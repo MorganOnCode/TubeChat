@@ -1,27 +1,32 @@
 #!/usr/bin/env node
-// Restore the gzipped-NDJSON Supabase backup into the self-hosted Postgres.
+// Restore the gzipped-NDJSON Supabase backup (May 2026 export) into the self-hosted
+// Postgres. For disaster recovery use the nightly restic dumps instead (see README):
+// this export is old, and a full run replaces everything ingested since.
 // Uses unnest(...::type[]) batch inserts so text/uuid/int/timestamptz/jsonb/vector
 // all parse cleanly from their backed-up text form.
 //
 // Usage:
-//   node scripts/restore-from-backup.mjs                 # truncate + full restore
+//   node scripts/restore-from-backup.mjs                 # full restore into an empty db
+//   node scripts/restore-from-backup.mjs --force         # same, wiping existing videos first
+//   node scripts/restore-from-backup.mjs --dir=<path>    # another export directory
 //   node scripts/restore-from-backup.mjs --no-truncate
 //   node scripts/restore-from-backup.mjs --table=transcript_chunks --limit=2000
 import { createReadStream } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { createGunzip } from 'node:zlib';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import postgres from 'postgres';
 
 const args = process.argv.slice(2);
+const force = args.includes('--force');
 const noTruncate = args.includes('--no-truncate');
 const onlyTable = args.find((a) => a.startsWith('--table='))?.split('=')[1];
 const limitArg = args.find((a) => a.startsWith('--limit='))?.split('=')[1];
 const ROW_LIMIT = limitArg ? parseInt(limitArg, 10) : Infinity;
 
 const here = path.dirname(new URL(import.meta.url).pathname);
-const envText = await readFile(path.join(here, '..', '.env'), 'utf8');
+const envText = await readFile(path.join(here, '..', '.env'), 'utf8').catch(() => '');
 const env = {};
 for (const line of envText.split('\n')) {
   const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
@@ -30,7 +35,8 @@ for (const line of envText.split('\n')) {
 const DATABASE_URL = process.env.DATABASE_URL || env.DATABASE_URL;
 if (!DATABASE_URL) throw new Error('DATABASE_URL not set (env or .env)');
 
-const BACKUP_DIR = path.join(here, '..', 'backups', 'supabase-2026-05-28');
+const BACKUP_DIR = args.find((a) => a.startsWith('--dir='))?.slice('--dir='.length)
+  ?? path.join(here, '..', 'backups', 'supabase-2026-05-28');
 const sql = postgres(DATABASE_URL, { max: 4, prepare: false, idle_timeout: 20 });
 
 // column -> Postgres type for the unnest cast
@@ -102,7 +108,15 @@ async function loadTable(t) {
 
 const targets = onlyTable ? TABLES.filter((t) => t.name === onlyTable) : TABLES;
 
+// Check everything that can be checked before touching the database.
+for (const t of targets) await access(path.join(BACKUP_DIR, `${t.name}.ndjson.gz`));
+
 if (!noTruncate && !onlyTable) {
+  const [{ count }] = await sql`SELECT COUNT(*)::int AS count FROM videos`;
+  if (count > 0 && !force) {
+    console.error(`Refusing to wipe a database that holds ${count} videos. Re-run with --force to replace them.`);
+    process.exit(1);
+  }
   console.log('Truncating target tables...');
   await sql`TRUNCATE channel_collections, transcript_chunks, video_tags, ingestion_logs, transcripts, videos, tags, collections, channels RESTART IDENTITY CASCADE`;
 }
