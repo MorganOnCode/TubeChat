@@ -15,38 +15,43 @@ export function getClient(): OpenAI {
 
 const MODEL = 'gpt-4o-mini';
 
+// Cleaning echoes its input, so a chunk must fit in the reply: 12,000 characters is
+// about 3,000 tokens, under CLEAN_MAX_TOKENS with room to spare.
+const CLEAN_CHUNK_CHARS = 12000;
+const CLEAN_MAX_TOKENS = 4096;
+
+/**
+ * Split a transcript into chunks of at most `max` characters without losing any
+ * text. Breaks after a sentence when there is one, else at a space: auto-captions
+ * often have no punctuation at all.
+ */
+export function splitForCleaning(text: string, max: number = CLEAN_CHUNK_CHARS): string[] {
+    const chunks: string[] = [];
+    let rest = text.trim();
+    while (rest.length > max) {
+        const window = rest.slice(0, max);
+        const sentenceEnd = Math.max(...['. ', '! ', '? '].map((p) => window.lastIndexOf(p))) + 1;
+        const cut = sentenceEnd > max / 2 ? sentenceEnd : window.lastIndexOf(' ');
+        const end = cut > 0 ? cut : max;
+        chunks.push(rest.slice(0, end).trim());
+        rest = rest.slice(end).trim();
+    }
+    if (rest) chunks.push(rest);
+    return chunks;
+}
+
 /**
  * Clean and format a raw transcript
  */
 export async function cleanTranscript(rawText: string): Promise<string> {
     const client = getClient();
-
-    const maxChunkLength = 30000;
-    const chunks: string[] = [];
-
-    if (rawText.length > maxChunkLength) {
-        const sentences = rawText.match(/[^.!?]+[.!?]+/g) || [rawText];
-        let currentChunk = '';
-
-        for (const sentence of sentences) {
-            if (currentChunk.length + sentence.length > maxChunkLength) {
-                chunks.push(currentChunk);
-                currentChunk = sentence;
-            } else {
-                currentChunk += sentence;
-            }
-        }
-        if (currentChunk) chunks.push(currentChunk);
-    } else {
-        chunks.push(rawText);
-    }
-
+    const chunks = splitForCleaning(rawText);
     const cleanedChunks: string[] = [];
 
     for (const chunk of chunks) {
         const response = await client.chat.completions.create({
             model: MODEL,
-            max_tokens: 4096,
+            max_tokens: CLEAN_MAX_TOKENS,
             temperature: 0.3,
             messages: [
                 {
@@ -68,8 +73,10 @@ ${chunk}`,
             ],
         });
 
-        const content = response.choices[0]?.message?.content;
-        cleanedChunks.push(content || chunk);
+        const choice = response.choices[0];
+        // A reply cut off at the token limit is missing its end; keep the raw text.
+        const complete = choice?.message?.content && choice.finish_reason !== 'length';
+        cleanedChunks.push(complete ? choice.message.content! : chunk);
     }
 
     return cleanedChunks.join('\n\n');
@@ -148,7 +155,8 @@ ${truncatedText}`,
         const content = response.choices[0]?.message?.content || '[]';
         const match = content.match(/\[[\s\S]*\]/);
         if (match) {
-            return JSON.parse(match[0]);
+            const tags: unknown = JSON.parse(match[0]);
+            return Array.isArray(tags) ? tags.filter((t): t is string => typeof t === 'string' && !!t.trim()) : [];
         }
         return [];
     } catch {

@@ -181,6 +181,7 @@ CREATE INDEX IF NOT EXISTS idx_videos_youtube_id ON videos(youtube_id);
 CREATE INDEX IF NOT EXISTS idx_videos_status ON videos(status);
 CREATE INDEX IF NOT EXISTS idx_videos_published_at ON videos(published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_transcripts_video ON transcripts(video_id);
+CREATE INDEX IF NOT EXISTS idx_transcript_chunks_video ON transcript_chunks(video_id);
 CREATE INDEX IF NOT EXISTS idx_channels_slug ON channels(slug);
 CREATE INDEX IF NOT EXISTS idx_channel_collections_collection ON channel_collections(collection_id);
 CREATE INDEX IF NOT EXISTS idx_ingestion_logs_video ON ingestion_logs(video_id);

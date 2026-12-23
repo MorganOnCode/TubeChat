@@ -116,7 +116,6 @@ export default async function Home() {
   const trendMax = trending[0]?.clips ?? 1;
   const topicNames = topics.slice(0, 6).map((t) => t.name);
   const statsLabel = `${stats.videos.toLocaleString()} videos · ${stats.chunks.toLocaleString()} segments indexed`;
-  const totalVideos = channels.reduce((sum, c) => sum + c.videoCount, 0);
 
   return (
     <main className="wrap" style={{ paddingBottom: 80 }}>

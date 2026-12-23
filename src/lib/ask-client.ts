@@ -4,14 +4,18 @@ export interface AskRequest {
   question: string;
   history?: { role: "user" | "assistant"; content: string }[];
   videoId?: string;
+  /** One channel id, or several separated by commas. */
   channelId?: string;
+  /** Date preset key from the ask box: 7d, 30d, 6m or 1y. */
+  date?: string;
   /** "extracts" = no-LLM quote cards (free-tier / fallback); default "answer". */
   mode?: "answer" | "extracts";
 }
 
 /**
  * POST /api/ask and dispatch each newline-delimited JSON event to `onEvent`.
- * Throws on a non-OK response or aborted/failed stream.
+ * Throws on a non-OK response, an aborted/failed stream, or a stream that ends
+ * before the server said `done` or `error`.
  */
 export async function streamAsk(
   body: AskRequest,
@@ -31,12 +35,15 @@ export async function streamAsk(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
+  let finished = false;
 
   const flush = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     try {
-      onEvent(JSON.parse(trimmed) as AskEvent);
+      const event = JSON.parse(trimmed) as AskEvent;
+      if (event.type === "done" || event.type === "error") finished = true;
+      onEvent(event);
     } catch {
       /* ignore malformed line */
     }
@@ -54,4 +61,5 @@ export async function streamAsk(
     }
   }
   flush(buf);
+  if (!finished) throw new Error("The answer stream ended early");
 }

@@ -22,7 +22,7 @@ export async function transcribeWithWhisper(videoId: string): Promise<Transcript
         // Check if yt-dlp is available
         try {
             execSync('yt-dlp --version', { stdio: 'ignore' });
-        } catch (e) {
+        } catch {
             console.error('❌ yt-dlp is not installed or not found in PATH.');
             return null;
         }
@@ -78,7 +78,7 @@ export async function transcribeWithWhisper(videoId: string): Promise<Transcript
 
         // Parse response
         // The response with verbose_json includes 'segments' array
-        const manualSegments: TranscriptSegment[] = (response.segments || []).map((seg: any) => ({
+        const manualSegments: TranscriptSegment[] = (response.segments || []).map((seg) => ({
             text: seg.text.trim(),
             offset: Math.round(seg.start * 1000),
             duration: Math.round((seg.end - seg.start) * 1000)

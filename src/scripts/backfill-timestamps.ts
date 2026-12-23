@@ -1,8 +1,9 @@
 import { config } from 'dotenv';
 config();
 
-import { sql, toVectorLiteral } from '../lib/db';
-import { generateEmbedding } from '../lib/llm';
+import { sql } from '../lib/db';
+import { chunkSegments } from '../lib/chunking';
+import { embedChunks, insertChunks } from '../lib/embed-chunks';
 import { fetchTranscript } from '../lib/transcript';
 
 /**
@@ -20,44 +21,9 @@ import { fetchTranscript } from '../lib/transcript';
  *   npm run backfill-timestamps -- --video=<youtube_id>
  */
 
-const CHUNK_SIZE = 1000;
-
-interface TimedSegment {
-  text: string;
-  offset: number; // ms
-  duration: number; // ms
-}
-interface Chunk {
-  text: string;
-  start: number;
-  end: number;
-}
-
 function getArg(name: string): string | null {
   const arg = process.argv.find((a) => a.startsWith(`--${name}=`));
   return arg ? arg.split('=')[1] : null;
-}
-
-/** Group consecutive timed cues into ~CHUNK_SIZE windows, carrying start/end seconds. */
-function chunkSegments(segments: TimedSegment[]): Chunk[] {
-  const out: Chunk[] = [];
-  let text = '';
-  let start: number | null = null;
-  let end = 0;
-  for (const seg of segments) {
-    const t = (seg.text || '').replace(/\s+/g, ' ').trim();
-    if (!t) continue;
-    if (start === null) start = Math.floor((seg.offset || 0) / 1000);
-    text += (text ? ' ' : '') + t;
-    end = Math.ceil(((seg.offset || 0) + (seg.duration || 0)) / 1000);
-    if (text.length >= CHUNK_SIZE) {
-      out.push({ text, start, end });
-      text = '';
-      start = null;
-    }
-  }
-  if (text.trim() && start !== null) out.push({ text, start, end });
-  return out;
 }
 
 async function main() {
@@ -75,9 +41,10 @@ async function main() {
   // first. `whisper`-sourced videos are excluded: they fell back to Whisper because
   // no caption track exists, so neither Supadata nor yt-dlp can ever recover their
   // timing — fetching them only wastes a credit on an empty result.
-  const videos = await sql<{ id: string; youtube_id: string; title: string }[]>`
-    SELECT v.id, v.youtube_id, v.title
+  const videos = await sql<{ id: string; youtube_id: string; title: string; published_at: string | null; channel_name: string | null }[]>`
+    SELECT v.id, v.youtube_id, v.title, v.published_at, c.name AS channel_name
     FROM videos v
+    LEFT JOIN channels c ON c.id = v.channel_id
     WHERE v.status = 'completed'
       AND coalesce(v.duration_seconds, 0) >= ${minDuration}
       AND EXISTS (
@@ -115,7 +82,7 @@ async function main() {
       continue;
     }
 
-    const chunks = chunkSegments(result.segments as TimedSegment[]);
+    const chunks = chunkSegments(result.segments);
     if (!chunks.length) {
       console.log(`   ⚠️  produced 0 chunks — skipping`);
       skipped++;
@@ -124,11 +91,16 @@ async function main() {
 
     // Embed all chunks first (slow OpenAI calls), then swap atomically so
     // retrieval never sees a chunkless video.
-    const rows: { content: string; start: number; end: number; vec: string }[] = [];
-    for (const ch of chunks) {
-      const emb = await generateEmbedding(ch.text);
-      if (!emb.length) continue;
-      rows.push({ content: ch.text, start: ch.start, end: ch.end, vec: toVectorLiteral(emb) });
+    let rows;
+    try {
+      rows = await embedChunks(
+        { channel: video.channel_name, title: video.title, publishedAt: video.published_at },
+        chunks,
+      );
+    } catch (e) {
+      console.log(`   ⚠️  embedding failed, chunks left as they were: ${e}`);
+      skipped++;
+      continue;
     }
     if (!rows.length) {
       console.log(`   ⚠️  embedding produced nothing — skipping`);
@@ -139,12 +111,7 @@ async function main() {
     await sql.begin(async (tx) => {
       await tx`UPDATE transcripts SET segments = ${sql.json(result.segments as unknown as Parameters<typeof sql.json>[0])}, updated_at = now() WHERE video_id = ${video.id}`;
       await tx`DELETE FROM transcript_chunks WHERE video_id = ${video.id}`;
-      for (const r of rows) {
-        await tx`
-          INSERT INTO transcript_chunks (video_id, content, start_time, end_time, embedding)
-          VALUES (${video.id}, ${r.content}, ${r.start}, ${r.end}, ${r.vec}::vector)
-        `;
-      }
+      await insertChunks(tx, video.id, rows);
     });
 
     done++;

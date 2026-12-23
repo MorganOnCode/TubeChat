@@ -5,6 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import type { SemanticChunk } from "./db";
+import type { AskScope } from "./request-guards";
 
 /** Normalize a question for cache-keying: lowercase, collapse whitespace, drop trailing punctuation. */
 export function normalizeQuestion(q: string): string {
@@ -16,6 +17,17 @@ export function scopeKey(scope: { channelId?: string | null; videoId?: string | 
     if (scope.videoId) return `v:${scope.videoId}`;
     if (scope.channelId) return `c:${scope.channelId}`;
     return "";
+}
+
+/**
+ * scopeKey() for a validated ask scope. One video or one channel gives the same key
+ * as scopeKey(), so existing cache rows stay valid. Built from the parsed scope, not
+ * the raw request, so the key always describes the videos that were searched.
+ */
+export function askScopeKey(scope: AskScope): string {
+    if (scope.videoId) return scopeKey({ videoId: scope.videoId });
+    const channels = scope.channelIds ? `c:${scope.channelIds.join(",")}` : "";
+    return scope.since ? `${channels}|since:${scope.since}` : channels;
 }
 
 /**

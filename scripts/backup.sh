@@ -18,7 +18,7 @@
 #
 set -euo pipefail
 
-APP_DIR="/opt/tubechat"
+APP_DIR="${APP_DIR:-/opt/tubechat}"   # overridden by tests/backup.test.ts only
 ENV_FILE="${APP_DIR}/.backup.env"
 CONTAINER="tubechat-postgres"
 DB_NAME="tubechat"
@@ -52,12 +52,21 @@ if ! restic snapshots >/dev/null 2>&1; then
   restic init
 fi
 
-# pipefail makes the pipeline fail if pg_dump fails (don't back up a partial dump).
-# DB dump → its own snapshot (tag: db).
-docker exec -e PGPASSWORD="$PGPASSWORD" "$CONTAINER" \
+# DB dump → its own snapshot (tag: db). When pg_dump dies halfway, pipefail fails the
+# pipeline, but restic has only seen its input end and has already saved a snapshot of
+# the partial dump. Drop it: retention keeps the newest N, so broken snapshots would
+# push good ones out.
+DUMP="tubechat-${STAMP}.dump"
+if ! docker exec -e PGPASSWORD="$PGPASSWORD" "$CONTAINER" \
     pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc \
-  | restic backup --stdin --stdin-filename "tubechat-${STAMP}.dump" \
+  | restic backup --stdin --stdin-filename "$DUMP" \
       --tag tubechat --tag db --tag nightly
+then
+  log "ERROR: database dump failed; removing its incomplete snapshot"
+  bad=$(restic snapshots --path "/${DUMP}" --json | grep -o '"short_id":"[^"]*"' | cut -d'"' -f4 || true)
+  if [[ -n "$bad" ]]; then restic forget "$bad"; fi
+  exit 1
+fi
 
 # App secrets → its own snapshot (tag: secrets) so a fresh-machine restore has the
 # API keys / DB password / CRON_SECRET, not just the data. Tiny; restic dedups.

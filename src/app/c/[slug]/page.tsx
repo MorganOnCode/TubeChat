@@ -7,7 +7,6 @@ import { getChannelCards, channelHandle, channelHref } from "@/lib/channels";
 import { ChannelAvatar } from "@/components/ui/ChannelAvatar";
 import { ChannelAskBox } from "@/components/channels/ChannelAskBox";
 import { VideoRow } from "@/components/ui/VideoRow";
-import { Eyebrow } from "@/components/ui/Eyebrow";
 import { formatCount, formatDuration, formatDate, formatAgo } from "@/lib/format";
 
 export const revalidate = 300;
