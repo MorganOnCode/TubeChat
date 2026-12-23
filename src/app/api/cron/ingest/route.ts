@@ -5,6 +5,7 @@ import { fetchTranscript } from '@/lib/transcript';
 import { processTranscript } from '@/lib/llm';
 import { resolveChannelId, generateSlug } from '@/lib/channel-resolver';
 import { COLLECTIONS } from '@/config/collections';
+import { clampInt, secretMatches } from '@/lib/request-guards';
 
 /**
  * Ingestion API endpoint
@@ -16,7 +17,8 @@ import { COLLECTIONS } from '@/config/collections';
  *   GET /api/cron/ingest?limit=5             — control videos per channel
  *   GET /api/cron/ingest?skip-llm=true       — skip LLM processing
  *
- * Security: Requires CRON_SECRET header or query param.
+ * Security: requires CRON_SECRET as the x-cron-secret header (or ?secret=, which
+ * ends up in access logs). With no CRON_SECRET configured the route is closed.
  *
  * NOTE: On the self-hosted VPS, YouTube blocks the datacenter IP for transcript
  * fetching — run ingestion from a residential IP (the laptop) via the scripts in
@@ -27,10 +29,8 @@ export const maxDuration = 300;
 
 function verifyCronSecret(request: NextRequest): boolean {
     const secret = process.env.CRON_SECRET;
-    if (!secret) return true;
-    const headerSecret = request.headers.get('x-cron-secret');
-    const querySecret = request.nextUrl.searchParams.get('secret');
-    return headerSecret === secret || querySecret === secret;
+    return secretMatches(request.headers.get('x-cron-secret'), secret)
+        || secretMatches(request.nextUrl.searchParams.get('secret'), secret);
 }
 
 interface ChannelRow { id: string; name: string }
@@ -103,6 +103,7 @@ async function ingestVideo(
             return { failed: true, error: 'No transcript available' };
         }
 
+        const { segments } = transcriptResult; // timed cues → clip timestamps
         let cleanedText = transcriptResult.text;
         let summary = '';
         let tags: string[] = [];
@@ -119,12 +120,15 @@ async function ingestVideo(
         }
 
         await sql`
-            INSERT INTO transcripts (video_id, raw_text, cleaned_text, summary, source, processing_status)
-            VALUES (${videoDbId}, ${transcriptResult.text}, ${cleanedText}, ${summary || null}, ${transcriptResult.source}, 'completed')
+            INSERT INTO transcripts (video_id, raw_text, cleaned_text, summary, segments, source, processing_status)
+            VALUES (${videoDbId}, ${transcriptResult.text}, ${cleanedText}, ${summary || null},
+                    ${segments?.length ? sql.json(segments as unknown as Parameters<typeof sql.json>[0]) : null},
+                    ${transcriptResult.source}, 'completed')
             ON CONFLICT (video_id) DO UPDATE SET
                 raw_text = EXCLUDED.raw_text,
                 cleaned_text = EXCLUDED.cleaned_text,
                 summary = EXCLUDED.summary,
+                segments = EXCLUDED.segments,
                 source = EXCLUDED.source,
                 processing_status = 'completed',
                 updated_at = now()
@@ -160,7 +164,7 @@ export async function GET(request: NextRequest) {
 
     const collectionSlug = request.nextUrl.searchParams.get('collection');
     const channelInput = request.nextUrl.searchParams.get('channel');
-    const limit = parseInt(request.nextUrl.searchParams.get('limit') || '3', 10);
+    const limit = clampInt(request.nextUrl.searchParams.get('limit'), 3, 1, 50);
     const skipLlm = request.nextUrl.searchParams.get('skip-llm') === 'true';
 
     const results = { processed: 0, skipped: 0, failed: 0, errors: [] as string[], channels: [] as string[] };

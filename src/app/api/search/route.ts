@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { searchVideos } from '@/lib/db';
+import { clampInt } from '@/lib/request-guards';
 
 export async function GET(request: NextRequest) {
     const searchParams = request.nextUrl.searchParams;
     const query = searchParams.get('q') || '';
-    const limit = parseInt(searchParams.get('limit') || '20', 10);
-    const offset = parseInt(searchParams.get('offset') || '0', 10);
+    const limit = clampInt(searchParams.get('limit'), 20, 1, 100);
+    const offset = clampInt(searchParams.get('offset'), 0, 0, 100_000);
 
     if (!query.trim()) {
         return NextResponse.json({

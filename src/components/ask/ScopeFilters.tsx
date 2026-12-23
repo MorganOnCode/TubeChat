@@ -13,14 +13,9 @@ const DATE_PRESETS: DatePreset[] = [
   { key: "1y", label: "Last year" },
 ];
 
-function ytLabel(url: string): string {
-  try {
-    const u = new URL(url);
-    const id = u.searchParams.get("v") || u.pathname.split("/").pop();
-    return id ? "Video · " + id.slice(0, 6) : "YouTube video";
-  } catch {
-    return "YouTube video";
-  }
+/** The video id in a youtube.com or youtu.be link, or null. */
+function ytVideoId(url: string): string | null {
+  return url.match(/(?:youtu\.be\/|[?&]v=|\/(?:shorts|live|embed)\/)([\w-]{11})(?![\w-])/)?.[1] ?? null;
 }
 
 export function ChannelFilter() {
@@ -171,9 +166,14 @@ export function AddScope({ topics = [] }: { topics?: string[] }) {
   const idSeq = useRef(0);
 
   const addUrl = (close: () => void) => {
-    if (!url.trim()) return;
+    const videoId = ytVideoId(url);
+    if (!videoId) return;
+    // A question is scoped to one video at most, so a new link replaces the last.
     setScope({
-      sources: [...scope.sources, { id: "u" + idSeq.current++, type: "video", label: ytLabel(url) }],
+      sources: [
+        ...scope.sources.filter((s) => s.type !== "video"),
+        { id: "u" + idSeq.current++, type: "video", label: "Video · " + videoId.slice(0, 6), videoId },
+      ],
     });
     setUrl("");
     close();

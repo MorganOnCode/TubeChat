@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { hybridSearch } from "@/lib/search-server";
-import { type VideoWithDetails } from "@/lib/db";
 import { Metadata } from "next";
 
 interface PageProps {
@@ -21,17 +20,6 @@ export async function generateMetadata({ searchParams }: PageProps): Promise<Met
         title: "Search - OpenTube",
         description: "Search through YouTube creator transcripts.",
     };
-}
-
-async function search(query: string): Promise<VideoWithDetails[]> {
-    if (!query.trim()) return [];
-
-    try {
-        return await hybridSearch(query, 50);
-    } catch (error) {
-        console.error("Search failed:", error);
-        return [];
-    }
 }
 
 function formatDate(dateString?: string): string {
@@ -82,25 +70,10 @@ function getSnippet(text: string, query: string, maxLength: number = 200): strin
     return snippet;
 }
 
-function SkeletonResult() {
-    return (
-        <div className="p-4 rounded-lg bg-[var(--background-secondary)] border border-[var(--border)]">
-            <div className="flex gap-4">
-                <div className="flex-shrink-0 w-32 aspect-video skeleton" />
-                <div className="flex-1 space-y-2">
-                    <div className="h-4 w-3/4 skeleton" />
-                    <div className="h-3 w-1/3 skeleton" />
-                    <div className="h-3 w-full skeleton mt-3" />
-                    <div className="h-3 w-2/3 skeleton" />
-                </div>
-            </div>
-        </div>
-    );
-}
-
 export default async function SearchPage({ searchParams }: PageProps) {
     const { q: query = '' } = await searchParams;
-    const results = await search(query);
+    // A failed search throws to error.tsx; "No results" would be a wrong answer.
+    const results = query.trim() ? await hybridSearch(query, 50) : [];
 
     return (
         <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-12">

@@ -1,7 +1,7 @@
 import { generateEmbedding } from './llm'; // Server-side only
 import {
     VideoWithDetails,
-    matchTranscriptChunks,
+    matchChunks,
     searchVideos,
     tagSearchVideos,
     getVideosByIds,
@@ -19,7 +19,7 @@ export async function semanticSearch(query: string, limit: number = 20): Promise
         const embedding = await generateEmbedding(query);
         if (embedding.length === 0) return [];
 
-        const chunks = await matchTranscriptChunks(embedding, 0.5, limit);
+        const chunks = await matchChunks(embedding, 0.5, limit);
         return chunks.map((c) => ({
             id: c.id,
             video_id: c.video_id,
@@ -55,6 +55,9 @@ export async function hybridSearch(query: string, limit: number = 20): Promise<V
     let semanticVideos: VideoWithDetails[] = [];
     if (semanticVideoIds.length > 0) {
         const data = await getVideosByIds(semanticVideoIds);
+        // `WHERE id IN (...)` returns rows in table order; put the best match first again.
+        const rank = new Map(semanticVideoIds.map((id, i) => [id, i]));
+        data.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
         semanticVideos = data.map((video) => {
             const bestChunk = semanticResults.find((r) => r.video_id === video.id);
             return {

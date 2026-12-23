@@ -1,8 +1,12 @@
 import { generateEmbedding, getClient } from '@/lib/llm';
 import { NextRequest } from 'next/server';
+import { parseAskScope, sanitizeHistory, type AskScope } from '@/lib/request-guards';
+import { ASK_CLIENT_RULES, ASK_GLOBAL_RULES, clientKey, limiter } from '@/lib/rate-limit';
 import {
     sql,
     matchChunks,
+    matchChunksInVideos,
+    getScopeVideoIds,
     ftsChunks,
     getCorpusVersion,
     getCachedQuery,
@@ -10,7 +14,7 @@ import {
     logQuery,
     type SemanticChunk,
 } from '@/lib/db';
-import { rrfFuse, normalizeQuestion, scopeKey, cacheKey, historyKey } from '@/lib/retrieval';
+import { rrfFuse, normalizeQuestion, scopeKey, askScopeKey, cacheKey, historyKey } from '@/lib/retrieval';
 import type { AskSource } from '@/lib/ask-types';
 
 interface Message {
@@ -21,6 +25,16 @@ interface Message {
 // Synthesis model: premium by default for citation-following + tone; reformulation
 // and follow-up generation stay on gpt-4o-mini → exactly one premium call per answer.
 const SYNTH_MODEL = process.env.ASK_SYNTH_MODEL ?? 'gpt-4o';
+
+/** Video metadata needed to cite a chunk. */
+interface CitedVideo {
+    id: string;
+    youtube_id: string;
+    title: string;
+    published_at: string | null;
+    channel_id: string | null;
+    channel_name: string;
+}
 
 // Live corpus size for the prompts, memoized for the process lifetime.
 let _videoCount: number | null = null;
@@ -43,7 +57,8 @@ async function corpusSizeLabel(): Promise<string> {
 }
 
 // Retrieval tuning -----------------------------------------------------------
-const VECTOR_FETCH = 30;        // vector arm candidates (more when scoped, below)
+const VECTOR_FETCH = 30;        // vector arm candidates (more for very wide scopes, below)
+const EXACT_SCOPE_VIDEOS = 1000; // scopes up to this many videos are ranked exactly
 const FTS_FETCH = 30;           // keyword arm candidates
 const FUSE_TOP = 12;            // chunks kept after RRF for synthesis
 const EXTRACT_CARDS = 6;        // quote cards in extractive mode
@@ -126,31 +141,27 @@ function shouldReformulate(userMessage: string, history: Message[]): boolean {
  */
 async function retrieveContext(
     searchQuery: string,
-    channelId?: string,
-    videoId?: string
-): Promise<{ chunks: SemanticChunk[]; videos: Map<string, any>; topSimilarity: number }> {
+    scope: AskScope
+): Promise<{ chunks: SemanticChunk[]; videos: Map<string, CitedVideo>; topSimilarity: number }> {
+    // Resolve scope → set of video ids. A scope that matches nothing is "not
+    // covered"; it must not widen to the whole archive.
+    const scopeVideoIds = await getScopeVideoIds(scope);
+    if (scopeVideoIds?.length === 0) return { chunks: [], videos: new Map(), topSimilarity: 0 };
+
     const embedding = await generateEmbedding(searchQuery);
     if (embedding.length === 0) return { chunks: [], videos: new Map(), topSimilarity: 0 };
 
-    // Resolve scope → set of video ids (if a video/channel filter is active).
-    let scopeVideoIds: string[] | null = null;
-    if (videoId) {
-        const rows = await sql<{ id: string }[]>`SELECT id FROM videos WHERE youtube_id = ${videoId} LIMIT 1`;
-        if (rows.length) scopeVideoIds = [rows[0].id];
-    } else if (channelId) {
-        const rows = await sql<{ id: string }[]>`SELECT id FROM videos WHERE channel_id = ${channelId}`;
-        scopeVideoIds = rows.map((r) => r.id);
-    }
-    const scoped = !!(scopeVideoIds && scopeVideoIds.length);
-
     // Vector arm (threshold 0 → top-k with real similarities for the gate) and
-    // keyword arm, in parallel. Over-fetch the vector arm when scoped so we still
-    // have candidates after the scope filter.
+    // keyword arm, in parallel. Very wide scopes use the archive-wide index,
+    // over-fetched so candidates survive the scope filter.
+    const exactScope = !!scopeVideoIds && scopeVideoIds.length <= EXACT_SCOPE_VIDEOS;
     let vectorHits: SemanticChunk[] = [];
     let ftsHits: SemanticChunk[] = [];
     try {
         [vectorHits, ftsHits] = await Promise.all([
-            matchChunks(embedding, 0.0, scoped ? VECTOR_FETCH * 2 : VECTOR_FETCH),
+            exactScope
+                ? matchChunksInVideos(embedding, VECTOR_FETCH, scopeVideoIds!)
+                : matchChunks(embedding, 0.0, scopeVideoIds ? VECTOR_FETCH * 2 : VECTOR_FETCH),
             ftsChunks(searchQuery, FTS_FETCH, scopeVideoIds),
         ]);
     } catch (e) {
@@ -158,8 +169,8 @@ async function retrieveContext(
         return { chunks: [], videos: new Map(), topSimilarity: 0 };
     }
 
-    if (scoped) {
-        const scopeSet = new Set(scopeVideoIds as string[]);
+    if (scopeVideoIds) {
+        const scopeSet = new Set(scopeVideoIds);
         vectorHits = vectorHits.filter((c) => scopeSet.has(c.video_id));
     }
 
@@ -170,14 +181,14 @@ async function retrieveContext(
     if (fused.length === 0) return { chunks: [], videos: new Map(), topSimilarity };
 
     const videoIds = [...new Set(fused.map((c) => c.video_id))];
-    const videos = await sql<any[]>`
+    const videos = await sql<CitedVideo[]>`
         SELECT v.id, v.youtube_id, v.title, v.published_at,
                c.id AS channel_id, c.name AS channel_name
         FROM videos v
         LEFT JOIN channels c ON c.id = v.channel_id
         WHERE v.id IN ${sql(videoIds)}
     `;
-    const videoMap = new Map(videos.map((v: any) => [v.id, v]));
+    const videoMap = new Map(videos.map((v) => [v.id, v]));
 
     return { chunks: fused, videos: videoMap, topSimilarity };
 }
@@ -221,10 +232,10 @@ const MAX_CHARS_PER_SOURCE = 1200;
  */
 function buildSourcesAndContext(
     chunks: SemanticChunk[],
-    videoMap: Map<string, any>
+    videoMap: Map<string, CitedVideo>
 ): { sources: AskSource[]; context: string } {
     const order: string[] = [];                       // youtube_id, first-seen (RRF) order
-    const grouped = new Map<string, { video: any; chunks: SemanticChunk[] }>();
+    const grouped = new Map<string, { video: CitedVideo; chunks: SemanticChunk[] }>();
     for (const chunk of chunks) {
         const video = videoMap.get(chunk.video_id);
         if (!video) continue;
@@ -272,8 +283,8 @@ function buildMessages(
     context: string,
     conversationHistory: Message[],
     systemPrompt: string
-): any[] {
-    const messages: any[] = [{ role: 'system', content: systemPrompt }];
+): { role: 'system' | 'user' | 'assistant'; content: string }[] {
+    const messages: ReturnType<typeof buildMessages> = [{ role: 'system', content: systemPrompt }];
     for (const msg of conversationHistory.slice(-8)) {
         messages.push({ role: msg.role, content: msg.content });
     }
@@ -318,7 +329,7 @@ async function generateFollowups(userMessage: string, answer: string): Promise<s
 }
 
 /** Extractive quote cards (no LLM): top fused chunks with longer snippets. */
-function buildExtracts(chunks: SemanticChunk[], videoMap: Map<string, any>): AskSource[] {
+function buildExtracts(chunks: SemanticChunk[], videoMap: Map<string, CitedVideo>): AskSource[] {
     const seen = new Set<string>();
     const out: AskSource[] = [];
     for (const chunk of chunks) {
@@ -356,7 +367,7 @@ function buildExtracts(chunks: SemanticChunk[], videoMap: Map<string, any>): Ask
 export async function POST(request: NextRequest) {
     let body: { question?: string; channelId?: string; videoId?: string; history?: Message[]; mode?: 'answer' | 'extracts' };
     try {
-        body = await request.json();
+        body = (await request.json()) ?? {};
     } catch {
         return Response.json({ error: 'Invalid request body' }, { status: 400 });
     }
@@ -367,9 +378,11 @@ export async function POST(request: NextRequest) {
     }
 
     const userMessage = question.trim().slice(0, 1000);
-    const conversationHistory: Message[] = (history || []).slice(-10);
+    const conversationHistory: Message[] = sanitizeHistory(history);
     const wantsExtracts = mode === 'extracts';
     const openai = getClient();
+    const scope = parseAskScope(body);
+    const client = clientKey(request.headers);
     const encoder = new TextEncoder();
     const startedAt = Date.now();
 
@@ -382,8 +395,19 @@ export async function POST(request: NextRequest) {
     const cacheable = true;
 
     const stream = new ReadableStream({
-        async start(controller) {
-            const send = (obj: unknown) => controller.enqueue(encoder.encode(JSON.stringify(obj) + '\n'));
+        async start(stream) {
+            // Once the answer is out, a visitor who navigates away must not stop the
+            // paid answer from being cached, so late writes to a closed stream are
+            // ignored. Before that they throw, which stops the generation.
+            let answered = false;
+            const ifOpen = (write: () => void) => {
+                try { write(); } catch (e) { if (!answered) throw e; }
+            };
+            const controller = { close: () => ifOpen(() => stream.close()) };
+            const send = (obj: { type: string } & Record<string, unknown>) => {
+                ifOpen(() => stream.enqueue(encoder.encode(JSON.stringify(obj) + '\n')));
+                if (obj.type === 'done') answered = true;
+            };
             try {
                 send({ type: 'stage', stage: 'searching' });
 
@@ -392,7 +416,7 @@ export async function POST(request: NextRequest) {
                 let key = '';
                 if (cacheable) {
                     corpusVersion = await getCorpusVersion();
-                    key = cacheKey(corpusVersion, sKey, mode, normalized, hKey);
+                    key = cacheKey(corpusVersion, askScopeKey(scope), wantsExtracts ? 'extracts' : 'answer', normalized, hKey);
                     const cached = await getCachedQuery(key);
                     if (cached) {
                         const p = cached.payload;
@@ -411,6 +435,19 @@ export async function POST(request: NextRequest) {
                         void logQuery({ question: userMessage, searchQuery: p.searchQuery ?? null, scopeKey: sKey, mode: cached.mode, cacheHit: true, latencyMs: Date.now() - startedAt });
                         return;
                     }
+                }
+
+                // --- Spend limits (everything past this point costs money) ----------
+                if (!limiter.take(`ask:${client}`, ASK_CLIENT_RULES)) {
+                    send({ type: 'error', message: "You've asked a lot of questions in a short time. Please try again a little later." });
+                    controller.close();
+                    return;
+                }
+                if (!limiter.take('ask:all', ASK_GLOBAL_RULES)) {
+                    console.error('Ask daily limit reached; refusing uncached questions');
+                    send({ type: 'error', message: 'tubechat has reached its question limit for today. Please try again tomorrow.' });
+                    controller.close();
+                    return;
                 }
 
                 // Live corpus size for the prompts (memoized across requests).
@@ -439,7 +476,7 @@ export async function POST(request: NextRequest) {
                 }
 
                 // --- Hybrid retrieval ----------------------------------------------
-                const { chunks, videos, topSimilarity } = await retrieveContext(searchQuery, channelId, videoId);
+                const { chunks, videos, topSimilarity } = await retrieveContext(searchQuery, scope);
                 const chunkIds = chunks.map((c) => c.id);
 
                 // --- Extractive mode OR low-confidence fallback (no LLM) ------------

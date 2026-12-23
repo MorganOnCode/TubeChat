@@ -20,6 +20,8 @@ export interface ScopeSource {
   id: string;
   type: "video" | "topic";
   label: string;
+  /** YouTube id, for type "video". */
+  videoId?: string;
 }
 
 export interface Scope {
@@ -78,6 +80,8 @@ export function AskProvider({
       if (scope.date.key !== "any") params.set("date", scope.date.key);
       if (scope.sources.length) {
         params.set("sources", scope.sources.map((s) => `${s.type}:${s.label}`).join("|"));
+        const video = scope.sources.find((s) => s.videoId);
+        if (video?.videoId) params.set("video", video.videoId);
       }
       router.push(`/ask?${params.toString()}`);
     },

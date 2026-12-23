@@ -10,13 +10,13 @@
 import postgres from "postgres";
 import pgvector from "pgvector/utils";
 import type { AskSource } from "./ask-types";
+import { isUuid, sanitizeSources } from "./request-guards";
 
 // ---------------------------------------------------------------------------
 // Connection (lazy: Next collects route metadata at build time without env)
 // ---------------------------------------------------------------------------
 
 declare global {
-    // eslint-disable-next-line no-var
     var __tubechatPg: ReturnType<typeof postgres> | undefined;
 }
 
@@ -57,7 +57,7 @@ export const sql = new Proxy(
     function () { /* never called directly */ } as unknown as ReturnType<typeof postgres>,
     {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        apply(_t, _this, args) { return (getSql() as any).apply(null, args); },
+        apply(_t, _this, args) { return (getSql() as any)(...args); },
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         get(_t, prop) { return (getSql() as any)[prop]; },
     }
@@ -155,19 +155,6 @@ export function toVectorLiteral(arr: number[]): string {
     return pgvector.toSql(arr);
 }
 
-/** Semantic search over transcript_chunks (replaces the match_transcript_chunks RPC). */
-export async function matchTranscriptChunks(
-    embedding: number[],
-    matchThreshold: number,
-    matchCount: number
-): Promise<SemanticChunk[]> {
-    if (!embedding.length) return [];
-    const vec = toVectorLiteral(embedding);
-    return await sql<SemanticChunk[]>`
-        SELECT * FROM match_transcript_chunks(${vec}::vector, ${matchThreshold}, ${matchCount})
-    `;
-}
-
 /**
  * Dimension-aware vector search. Routes to the 512-dim shadow column + RPC when
  * the query vector is 512-dim (post-cutover), else the live 1536 column. This is
@@ -188,6 +175,52 @@ export async function matchChunks(
     return await sql<SemanticChunk[]>`
         SELECT * FROM match_transcript_chunks(${vec}::vector, ${matchThreshold}, ${matchCount})
     `;
+}
+
+/**
+ * Exact nearest chunks within a set of videos. The archive-wide matchChunks()
+ * returns the global top-k, which for one video or channel usually holds none of
+ * its chunks, so scoped questions rank the scope itself. MATERIALIZED keeps the
+ * planner off the approximate index, which has the same problem.
+ */
+export async function matchChunksInVideos(
+    embedding: number[],
+    matchCount: number,
+    videoIds: string[]
+): Promise<SemanticChunk[]> {
+    if (!embedding.length || !videoIds.length) return [];
+    const vec = toVectorLiteral(embedding);
+    const column = embedding.length === 512 ? sql`embedding_v2` : sql`embedding`;
+    return await sql<SemanticChunk[]>`
+        WITH scoped AS MATERIALIZED (
+            SELECT id, video_id, content, start_time, ${column} AS vec
+            FROM transcript_chunks
+            WHERE video_id IN ${sql(videoIds)} AND ${column} IS NOT NULL
+        )
+        SELECT id, video_id, content, start_time, 1 - (vec <=> ${vec}::vector) AS similarity
+        FROM scoped
+        ORDER BY vec <=> ${vec}::vector
+        LIMIT ${matchCount}
+    `;
+}
+
+/** Ids of the videos inside an ask scope, or null when the scope is the whole archive. */
+export async function getScopeVideoIds(scope: {
+    videoId: string | null;
+    channelIds: string[] | null;
+    since: string | null;
+}): Promise<string[] | null> {
+    const { videoId, channelIds, since } = scope;
+    if (!videoId && !channelIds && !since) return null;
+    if (!videoId && channelIds?.length === 0) return [];
+    const rows = await sql<{ id: string }[]>`
+        SELECT id FROM videos
+        WHERE TRUE
+          ${videoId ? sql`AND youtube_id = ${videoId}` : sql``}
+          ${!videoId && channelIds ? sql`AND channel_id IN ${sql(channelIds)}` : sql``}
+          ${!videoId && since ? sql`AND published_at >= ${since}::date` : sql``}
+    `;
+    return rows.map((r) => r.id);
 }
 
 /**
@@ -219,6 +252,11 @@ export async function ftsChunks(
 // ---------------------------------------------------------------------------
 // App helpers (used by pages + /api routes). No `client` argument.
 // ---------------------------------------------------------------------------
+
+/** ILIKE "contains" pattern that matches the user's %, _ and \ literally. */
+export function containsPattern(q: string): string {
+    return `%${q.replace(/[\\%_]/g, "\\$&")}%`;
+}
 
 const tagsAgg = (alias = "v") => sql`
     COALESCE(
@@ -278,7 +316,7 @@ export async function searchVideos(
     const { limit = 20, offset = 0 } = options;
     const q = query.trim();
     if (!q) return [];
-    const like = `%${q}%`;
+    const like = containsPattern(q);
 
     return await sql<VideoWithDetails[]>`
         WITH hits AS (
@@ -316,7 +354,7 @@ export async function tagSearchVideos(query: string, limit = 20): Promise<VideoW
             SELECT DISTINCT vt.video_id AS id
             FROM tags tg
             JOIN video_tags vt ON vt.tag_id = tg.id
-            WHERE tg.name ILIKE ${`%${q}%`}
+            WHERE tg.name ILIKE ${containsPattern(q)}
         )
         SELECT
             v.*,
@@ -396,26 +434,22 @@ export async function saveAnswer(
     return row.id;
 }
 
-/** Fetch a shared answer by id; null on miss or malformed id. */
+/** Fetch a shared answer by id; null on miss or malformed id. Throws if the db is down. */
 export async function getAnswer(id: string): Promise<SavedAnswer | null> {
-    try {
-        const [row] = await sql<(Omit<SavedAnswer, "sources"> & { sources: AskSource[] | string })[]>`
-            SELECT id, question, answer, sources, created_at
-            FROM answers WHERE id = ${id} LIMIT 1
-        `;
-        if (!row) return null;
-        // Legacy rows wrote sources via `${JSON.stringify(x)}::jsonb`, which
-        // double-encodes into a jsonb *string*; recover those into an array.
-        let sources: AskSource[] = [];
-        if (typeof row.sources === "string") {
-            try { sources = JSON.parse(row.sources); } catch { sources = []; }
-        } else if (Array.isArray(row.sources)) {
-            sources = row.sources;
-        }
-        return { ...row, sources };
-    } catch {
-        return null;
+    if (!isUuid(id)) return null;
+    const [row] = await sql<(Omit<SavedAnswer, "sources"> & { sources: unknown })[]>`
+        SELECT id, question, answer, sources, created_at
+        FROM answers WHERE id = ${id} LIMIT 1
+    `;
+    if (!row) return null;
+    // Legacy rows wrote sources via `${JSON.stringify(x)}::jsonb`, which
+    // double-encodes into a jsonb *string*; recover those into an array.
+    let sources = row.sources;
+    if (typeof sources === "string") {
+        try { sources = JSON.parse(sources); } catch { sources = []; }
     }
+    // Rows saved before /api/answers validated its input can hold anything.
+    return { ...row, sources: sanitizeSources(sources) };
 }
 
 // ---------------------------------------------------------------------------

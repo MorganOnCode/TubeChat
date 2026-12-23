@@ -32,10 +32,19 @@ const FOLLOWUPS = [
 
 const THREAD_KEY = "tubechat-ask-thread";
 
+interface ThreadScope {
+  videoId?: string;
+  channelId?: string; // comma-separated when several channels are selected
+  date?: string;
+}
+
 interface SavedThread {
   turns: Turn[];
-  scope: { videoId?: string; channelId?: string };
+  scope: ThreadScope;
 }
+
+const sameScope = (a: ThreadScope, b: ThreadScope) =>
+  a.videoId === b.videoId && a.channelId === b.channelId && a.date === b.date;
 
 function stageText(stage: AskStage | null, count: number | null): string {
   if (stage === "found") return `Found ${count ?? 0} relevant clip${count === 1 ? "" : "s"}`;
@@ -52,7 +61,7 @@ function AskPageInner() {
   const idRef = useRef(0);
   const didInit = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
-  const scopeRef = useRef<{ videoId?: string; channelId?: string }>({});
+  const scopeRef = useRef<ThreadScope>({});
   const railRef = useRef<HTMLDivElement>(null);
   const cardRefs = useRef<Record<number, HTMLAnchorElement | null>>({});
   const turnRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -79,6 +88,7 @@ function AskPageInner() {
     streamAsk(
       {
         question,
+        ...(scopeRef.current.date ? { date: scopeRef.current.date } : {}),
         history,
         ...(scopeRef.current.videoId ? { videoId: scopeRef.current.videoId } : {}),
         ...(scopeRef.current.channelId ? { channelId: scopeRef.current.channelId } : {}),
@@ -94,9 +104,13 @@ function AskPageInner() {
       },
       controller.signal,
     ).catch((err) => {
-      if (err?.name !== "AbortError") {
-        patch(id, { done: true, stage: null, error: "Couldn't reach the server. Please retry." });
-      }
+      // Aborted = a newer question took over; without this the old turn spins forever.
+      // A turn that is already done was only waiting for follow-up chips: leave it.
+      const error =
+        err?.name === "AbortError"
+          ? "Stopped when you asked another question."
+          : "The connection dropped before the answer finished. Please retry.";
+      setTurns((prev) => prev.map((t) => (t.id === id && !t.done ? { ...t, done: true, stage: null, error } : t)));
     });
   };
 
@@ -106,8 +120,11 @@ function AskPageInner() {
     const id = (idRef.current += 1);
     const chips: string[] = [];
     if (scopeRef.current.videoId) chips.push("▶ this video");
-    else if (scopeRef.current.channelId) chips.push("this channel");
-    else chips.push("all channels");
+    else if (scopeRef.current.channelId) {
+      const n = scopeRef.current.channelId.split(",").length;
+      chips.push(n === 1 ? "this channel" : `${n} channels`);
+    } else chips.push("all channels");
+    if (scopeRef.current.date && !scopeRef.current.videoId) chips.push(`last ${scopeRef.current.date}`);
     const history = historyFromTurns();
     setTurns((prev) => [
       ...prev,
@@ -122,9 +139,10 @@ function AskPageInner() {
     didInit.current = true;
 
     const q = (searchParams.get("q") || "").trim();
-    const paramScope = {
+    const paramScope: ThreadScope = {
       videoId: searchParams.get("video") || undefined,
-      channelId: (searchParams.get("channels") || "").split(",")[0] || undefined,
+      channelId: searchParams.get("channels") || undefined,
+      date: searchParams.get("date") || undefined,
     };
 
     let saved: SavedThread | null = null;
@@ -146,12 +164,16 @@ function AskPageInner() {
 
     if (q) {
       // Refreshing an already-asked thread (q still in the URL) → restore, don't re-ask.
-      if (!(saved && saved.turns?.[0]?.question === q && restore(saved))) {
+      // The scope must match too: every video page offers "Summarize this video".
+      if (!(saved && saved.turns?.[0]?.question === q && sameScope(saved.scope ?? {}, paramScope) && restore(saved))) {
         scopeRef.current = paramScope;
         ask(q);
       }
       router.replace("/ask"); // strip ?q= so a later refresh restores from storage
-    } else if (!(saved && restore(saved))) {
+    } else if (
+      // "Ask this channel" links carry a scope and no question: don't bury them under an old thread.
+      !(saved && (sameScope({}, paramScope) || sameScope(saved.scope ?? {}, paramScope)) && restore(saved))
+    ) {
       scopeRef.current = paramScope;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -326,7 +348,7 @@ function AskPageInner() {
                         · {turn.sources.length} sources
                       </span>
                     )}
-                    {turn.done && !turn.error && (
+                    {turn.done && !turn.error && turn.answer && (
                       <button
                         className="btn ghost"
                         style={{ marginLeft: "auto", padding: "5px 11px", fontSize: 12.5 }}
