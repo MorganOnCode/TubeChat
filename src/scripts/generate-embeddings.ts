@@ -1,82 +1,13 @@
 import { config } from 'dotenv';
 config();
 
-import { sql, toVectorLiteral } from '../lib/db';
-import { generateEmbedding } from '../lib/llm';
-import { buildEmbedText } from '../lib/retrieval';
-
-const CHUNK_SIZE = 1000;
-const CHUNK_OVERLAP = 100;
+import { sql } from '../lib/db';
+import { embedChunks, insertChunks } from '../lib/embed-chunks';
+import { chunkSegments, normalizeSegments, splitText, type Chunk, type TimedSegment } from '../lib/chunking';
 
 function getArg(name: string): string | null {
     const arg = process.argv.find(a => a.startsWith(`--${name}=`));
     return arg ? arg.split('=')[1] : null;
-}
-
-interface Chunk {
-    text: string;
-    start: number | null; // seconds
-    end: number | null;   // seconds
-}
-
-interface TimedSegment {
-    text: string;
-    offset: number;   // ms
-    duration: number; // ms
-}
-
-function splitText(text: string): Chunk[] {
-    const chunks: Chunk[] = [];
-    if (!text) return chunks;
-    const normalized = text.replace(/\s+/g, ' ').trim();
-
-    let start = 0;
-    while (start < normalized.length) {
-        let end = start + CHUNK_SIZE;
-        if (end < normalized.length) {
-            const boundary = normalized.slice(start, end + 50).lastIndexOf('.');
-            if (boundary > CHUNK_SIZE * 0.8) end = start + boundary + 1;
-        }
-        chunks.push({ text: normalized.slice(start, end).trim(), start: null, end: null });
-        start = end - CHUNK_OVERLAP;
-    }
-    return chunks;
-}
-
-/**
- * Coerce the stored `transcripts.segments` value into a timed-segment array.
- * Accepts a real jsonb array (correct, current writes) and also recovers from a
- * legacy jsonb *string* (double-encoded by the old `${JSON.stringify(x)}::jsonb`
- * pattern). Returns null when there are no usable timed segments.
- */
-function normalizeSegments(value: TimedSegment[] | string | null | undefined): TimedSegment[] | null {
-    let segs: unknown = value;
-    if (typeof segs === 'string') {
-        try { segs = JSON.parse(segs); } catch { return null; }
-    }
-    return Array.isArray(segs) && segs.length ? (segs as TimedSegment[]) : null;
-}
-
-/** Group timed caption cues into ~CHUNK_SIZE windows, carrying start/end seconds. */
-function chunkSegments(segments: TimedSegment[]): Chunk[] {
-    const out: Chunk[] = [];
-    let text = '';
-    let start: number | null = null;
-    let end = 0;
-    for (const seg of segments) {
-        const t = (seg.text || '').replace(/\s+/g, ' ').trim();
-        if (!t) continue;
-        if (start === null) start = Math.floor((seg.offset || 0) / 1000);
-        text += (text ? ' ' : '') + t;
-        end = Math.ceil(((seg.offset || 0) + (seg.duration || 0)) / 1000);
-        if (text.length >= CHUNK_SIZE) {
-            out.push({ text, start, end });
-            text = '';
-            start = null;
-        }
-    }
-    if (text.trim() && start !== null) out.push({ text, start, end });
-    return out;
 }
 
 async function generateEmbeddings() {
@@ -99,6 +30,7 @@ async function generateEmbeddings() {
 
     console.log(`Found ${videos.length} videos to process.`);
     let processedCount = 0;
+    let failedCount = 0;
 
     for (const video of videos) {
         // Prefer timed caption cues (gives each chunk a start/end for deep-links);
@@ -130,40 +62,25 @@ async function generateEmbeddings() {
             `   🎬 Processing: ${video.title} (${chunks.length} chunks${segments ? ', timed' : ''})`,
         );
 
-        let inserted = 0;
-        for (const chunk of chunks) {
-            try {
-                // Embed the contextual-prefixed text (channel/title/date) into BOTH the
-                // live 1536 column and the 512 shadow column, so new videos are searchable
-                // before and after the EMBED_DIMS cutover. The displayed `content` stays raw.
-                const embedText = buildEmbedText(
-                    { channel: video.channel_name, title: video.title, publishedAt: video.published_at },
-                    chunk.text,
-                );
-                const [emb1536, emb512] = await Promise.all([
-                    generateEmbedding(embedText, 1536),
-                    generateEmbedding(embedText, 512),
-                ]);
-                if (!emb1536.length) continue;
-                const v512 = emb512.length ? toVectorLiteral(emb512) : null;
-                await sql`
-                    INSERT INTO transcript_chunks (video_id, content, start_time, end_time, embedding, embedding_v2)
-                    VALUES (${video.id}, ${chunk.text}, ${chunk.start}, ${chunk.end},
-                            ${toVectorLiteral(emb1536)}::vector, ${v512}::vector)
-                `;
-                inserted++;
-            } catch (e) {
-                console.error('      Embedding failed:', e);
-            }
-        }
-
-        if (inserted > 0) {
+        // All or nothing per video: a video that already has chunks is never picked
+        // up again, so a partial save would leave a permanent hole in search.
+        try {
+            const rows = await embedChunks(
+                { channel: video.channel_name, title: video.title, publishedAt: video.published_at },
+                chunks,
+            );
+            if (!rows.length) continue;
+            await sql.begin((tx) => insertChunks(tx, video.id, rows));
             processedCount++;
-            console.log(`      ✅ ${inserted} chunks saved.`);
+            console.log(`      ✅ ${rows.length} chunks saved.`);
+        } catch (e) {
+            failedCount++;
+            console.error('      ❌ Embedding failed, video left for the next run:', e);
         }
     }
 
     console.log(`\n✅ Finished embedding generation. New videos processed: ${processedCount}`);
+    if (failedCount) console.log(`❌ Failed: ${failedCount} (re-run to retry)`);
 }
 
 generateEmbeddings()

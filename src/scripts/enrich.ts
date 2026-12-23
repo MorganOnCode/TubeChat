@@ -18,11 +18,12 @@ async function enrichVideos() {
     console.log('-----------------------------');
 
     // Pending = completed videos whose transcript has no summary yet (or a specific video / all with --force)
-    const pending = await sql<{ video_id: string; raw_text: string | null; title: string }[]>`
+    const pending = await sql<{ video_id: string; raw_text: string; title: string }[]>`
         SELECT t.video_id, t.raw_text, v.title
         FROM transcripts t
         JOIN videos v ON v.id = t.video_id AND v.status = 'completed'
-        WHERE ${videoIdArg ? sql`t.video_id = ${videoIdArg}` : (forceUpdate ? sql`TRUE` : sql`t.summary IS NULL`)}
+        WHERE COALESCE(t.raw_text, '') <> ''  -- textless rows would fill the LIMIT forever
+          AND ${videoIdArg ? sql`t.video_id = ${videoIdArg}` : (forceUpdate ? sql`TRUE` : sql`COALESCE(t.summary, '') = ''`)}
         LIMIT ${limit}
     `;
 
@@ -38,17 +39,13 @@ async function enrichVideos() {
     for (const t of pending) {
         const title = t.title || 'Unknown Title';
         console.log(`🎬 Enriching: ${title.slice(0, 50)}...`);
-        console.log(`   📝 Transcript length: ${t.raw_text?.length || 0} chars`);
-
-        if (!t.raw_text) {
-            console.log('   ⚠️  No raw text available, skipping.');
-            continue;
-        }
+        console.log(`   📝 Transcript length: ${t.raw_text.length} chars`);
 
         try {
             console.log('   🤖 Processing with LLM...');
             const start = Date.now();
             const processed = await processTranscript(t.raw_text);
+            if (!processed.summary) throw new Error('model returned an empty summary');
             const duration = ((Date.now() - start) / 1000).toFixed(1);
             console.log(`   ✅ Processed in ${duration}s. Summary: ${processed.summary.length} chars. Tags: ${processed.tags.join(', ')}`);
 

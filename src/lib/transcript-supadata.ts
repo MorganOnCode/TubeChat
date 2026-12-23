@@ -57,12 +57,12 @@ export async function fetchTranscriptSupadata(videoId: string): Promise<Supadata
     }
 }
 
-function parseSupadataResponse(data: any, videoId: string): SupadataResult | null {
+function parseSupadataResponse(data: { content?: Partial<SupadataTranscriptSegment>[] }, videoId: string): SupadataResult | null {
     const entries = data.content || [];
 
     if (Array.isArray(entries) && entries.length > 0) {
         const segments: SupadataTranscriptSegment[] = entries
-            .map((e: any) => ({
+            .map((e) => ({
                 text: (e.text || '').trim(),
                 offset: e.offset || 0,
                 duration: e.duration || 0,

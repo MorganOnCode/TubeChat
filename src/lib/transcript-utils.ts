@@ -33,7 +33,8 @@ export function cleanTranscriptText(text: string, options: CleanOptions = {}): s
 
     if (addParagraphs) {
         // Split into sentences and group into paragraphs
-        const sentences = cleaned.match(/[^.!?]+[.!?]+/g) || [cleaned];
+        // The second alternative keeps a last sentence that has no end punctuation.
+        const sentences = cleaned.match(/[^.!?]*[.!?]+|[^.!?]+$/g) || [cleaned];
         const paragraphs: string[] = [];
 
         for (let i = 0; i < sentences.length; i += sentencesPerParagraph) {
